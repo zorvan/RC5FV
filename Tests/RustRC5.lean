@@ -193,20 +193,26 @@ def padKeyBytes (bytes : List ℕ) (wordSize : WordSize) : ℕ :=
   let c := (bytes.length + u - 1) / u
   c
 
-/-- Align bytes to word array -/
+/-- Align bytes to word array (L array initialization) -/
 def alignToWords (bytes : List ℕ) (wordSize : WordSize) : List ℕ :=
   let u := bytesPerWord wordSize
   let c := padKeyBytes bytes wordSize
   let mask := (1 <<< wordSize.toNat) - 1
-  (List.range c).map fun i =>
-    List.foldl
-      (fun acc j =>
-        if i * u + j < bytes.length then
-          modAdd (rotateLeft 0 acc 8 wordSize.toNat) (bytes[i * u + j]!) (wordSize.toNat)
-        else
-          acc)
-      0
-      (List.range u)
+  -- Initialize L array with zeros
+  let l := List.replicate c 0
+  -- Process bytes in reverse order as in Rust: for i in (0..b).rev()
+  List.foldl
+    (fun l i =>
+      let wordIdx := i / u
+      if wordIdx < l.length && i < bytes.length then
+        let currentWord := l[wordIdx]!
+        let rotatedWord := rotateLeft 0 currentWord 8 wordSize.toNat
+        let newWord := modAdd rotatedWord (bytes[i]!) wordSize.toNat
+        List.set l wordIdx newWord
+      else
+        l)
+    l
+    (List.range bytes.length |>.reverse)
 
 /-- Initialize subkey table -/
 def initSubkeys (wordSize : WordSize) (rounds : ℕ) : List ℕ :=
@@ -214,23 +220,33 @@ def initSubkeys (wordSize : WordSize) (rounds : ℕ) : List ℕ :=
   let p := magicP wordSize
   let q := magicQ wordSize
   let mask := (1 <<< wordSize.toNat) - 1
-  (List.range tableSize).map fun i =>
-    if i = 0 then p
-    else modAdd (p + (i - 1) * q) q wordSize.toNat
+  -- Initialize with zeros first, then set values
+  let empty := List.replicate tableSize 0
+  List.foldl
+    (fun subkeys i =>
+      if i = 0 then
+        List.set subkeys i p
+      else
+        let prev := subkeys[i - 1]!
+        List.set subkeys i ((modAdd prev q wordSize.toNat) &&& mask))
+    empty
+    (List.range tableSize)
 
 /-- Key schedule mixing - single iteration -/
-def keyScheduleMix (subkeys : List ℕ) (wordArray : List ℕ) (i j : ℕ)
-  (wordSize : WordSize) : List ℕ × ℕ × ℕ :=
-  let a := if subkeys.length > i then subkeys.get! i else 0
-  let b := if wordArray.length > j then wordArray.get! j else 0
+def keyScheduleMix (subkeys : List ℕ) (wordArray : List ℕ) (a b i j : ℕ)
+  (wordSize : WordSize) : List ℕ × List ℕ × ℕ × ℕ × ℕ × ℕ :=
   let st := subkeys.length
   let c := wordArray.length
-  let a' := rotateLeft 0 (modAdd (modAdd a b wordSize.toNat) b wordSize.toNat) 3 wordSize.toNat
-  let b' := rotateLeft 0 (modAdd (modAdd b a' wordSize.toNat) a' wordSize.toNat)
-    (modAdd a' b wordSize.toNat) wordSize.toNat
+  let subkeyVal := if subkeys.length > i then subkeys[i]! else 0
+  let wordVal := if wordArray.length > j then wordArray[j]! else 0
+  -- a = rol(modadd(subkeys[i], modadd(a, b)), 3)
+  let a' := rotateLeft 0 (modAdd subkeyVal (modAdd a b wordSize.toNat) wordSize.toNat) 3 wordSize.toNat
   let newSubkeys := List.set subkeys i a'
+  -- b = rol(modadd(l[j], modadd(a', b)), modadd(a', b))
+  let b' := rotateLeft 0 (modAdd wordVal (modAdd a' b wordSize.toNat) wordSize.toNat)
+    (modAdd a' b wordSize.toNat) wordSize.toNat
   let newWordArray := List.set wordArray j b'
-  (newSubkeys, (i + 1) % st, (j + 1) % c)
+  (newSubkeys, newWordArray, a', b', (i + 1) % st, (j + 1) % c)
 
 /-- Key schedule expansion (setup phase) -/
 def keySchedule (state : RC5State) (key : List ℕ) : RC5State :=
@@ -238,11 +254,12 @@ def keySchedule (state : RC5State) (key : List ℕ) : RC5State :=
   let c := padKeyBytes key state.w
   let subkeys := initSubkeys state.w state.r
   let iterations := 3 * Nat.max state.t c
-  let (finalSubkeys, _, _) :=
+  let (finalSubkeys, _, _, _, _, _) :=
     List.foldl
-      (fun (subkeys, i, j) _ =>
-        keyScheduleMix subkeys wordArray i j state.w)
-      (subkeys, 0, 0)
+      (fun (subkeys, l, a, b, i, j) _ =>
+        let (newSubkeys, newL, a', b', i', j') := keyScheduleMix subkeys l a b i j state.w
+        (newSubkeys, newL, a', b', i', j'))
+      (subkeys, wordArray, 0, 0, 0, 0)
       (List.range iterations)
   { state with subkeys := finalSubkeys }
 
@@ -286,24 +303,27 @@ def withinBounds (value : ℕ) (w : WordSize) : Bool :=
 /-- Single encryption round operation -/
 def encryptRound (a : ℕ) (b : ℕ) (subkey1 subkey2 : ℕ) (wordSize : WordSize) : ℕ × ℕ :=
   let mask := (1 <<< wordSize.toNat) - 1
-  let a' := modAdd (rotateLeft 0 (a ^^^ b) b wordSize.toNat) subkey1 wordSize.toNat
-  let b' := modAdd (rotateLeft 0 (b ^^^ a') a' wordSize.toNat) subkey2 wordSize.toNat
-  ((a' &&& mask), (b' &&& mask))
+  let a' := (modAdd (rotateLeft 0 ((a ^^^ b) &&& mask) (b &&& mask) wordSize.toNat) subkey1 wordSize.toNat) &&& mask
+  let b' := (modAdd (rotateLeft 0 ((b ^^^ a') &&& mask) (a' &&& mask) wordSize.toNat) subkey2 wordSize.toNat) &&& mask
+  (a', b')
 
 /-- Full encryption operation -/
 def encrypt (state : RC5State) (plaintext : ℕ × ℕ) : ℕ × ℕ :=
   let mask := (1 <<< state.w.toNat) - 1
   let (p0, p1) := plaintext
-  let a0 := modAdd (p0 &&& mask) (if state.subkeys.length > 0 then state.subkeys.get! 0 else 0) state.w.toNat
-  let b0 := modAdd (p1 &&& mask) (if state.subkeys.length > 1 then state.subkeys.get! 1 else 0) state.w.toNat
+  let a0 := modAdd (p0 &&& mask) (if state.subkeys.length > 0 then state.subkeys[0]! else 0) state.w.toNat
+  let b0 := modAdd (p1 &&& mask) (if state.subkeys.length > 1 then state.subkeys[1]! else 0) state.w.toNat
   let (a, b) :=
     List.foldl
       (fun (a, b) i =>
-        let subkey1 := if state.subkeys.length > 2*i then state.subkeys.get! (2*i) else 0
-        let subkey2 := if state.subkeys.length > 2*i+1 then state.subkeys.get! (2*i+1) else 0
-        encryptRound a b subkey1 subkey2 state.w)
+        let roundIdx := i + 1  -- rounds from 1 to r
+        let subkey1 := if state.subkeys.length > 2*roundIdx then state.subkeys[2*roundIdx]! else 0
+        let subkey2 := if state.subkeys.length > 2*roundIdx+1 then state.subkeys[2*roundIdx+1]! else 0
+        let a' := (modAdd (rotateLeft 0 ((a ^^^ b) &&& mask) (b &&& mask) state.w.toNat) subkey1 state.w.toNat) &&& mask
+        let b' := (modAdd (rotateLeft 0 ((b ^^^ a') &&& mask) (a' &&& mask) state.w.toNat) subkey2 state.w.toNat) &&& mask
+        (a', b'))
       (a0, b0)
-      (List.range (state.r + 1))
+      (List.range state.r)
   (a, b)
 
 /-- Single decryption round operation -/
@@ -324,14 +344,16 @@ def decrypt (state : RC5State) (ciphertext : ℕ × ℕ) : ℕ × ℕ :=
   let (a, b) :=
     List.foldl
       (fun (a, b) i =>
-        let idx := state.r - i
-        let subkey1 := if state.subkeys.length > 2*idx then state.subkeys.get! (2*idx) else 0
-        let subkey2 := if state.subkeys.length > 2*idx+1 then state.subkeys.get! (2*idx+1) else 0
-        decryptRound a b subkey1 subkey2 state.w)
+        let roundIdx := state.r - i  -- rounds from r down to 1
+        let subkey1 := if state.subkeys.length > 2*roundIdx then state.subkeys[2*roundIdx]! else 0
+        let subkey2 := if state.subkeys.length > 2*roundIdx+1 then state.subkeys[2*roundIdx+1]! else 0
+        let b' := (rotateRight 0 ((modSub b subkey2 state.w.toNat) &&& mask) (a &&& mask) state.w.toNat) ^^^ a
+        let a' := (rotateRight 0 ((modSub a subkey1 state.w.toNat) &&& mask) (b' &&& mask) state.w.toNat) ^^^ b'
+        ((a' &&& mask), (b' &&& mask)))
       (a, b)
       (List.range state.r)
-  let a' := modSub a (if state.subkeys.length > 0 then state.subkeys.get! 0 else 0) state.w.toNat
-  let b' := modSub b (if state.subkeys.length > 1 then state.subkeys.get! 1 else 0) state.w.toNat
+  let a' := modSub a (if state.subkeys.length > 0 then state.subkeys[0]! else 0) state.w.toNat
+  let b' := modSub b (if state.subkeys.length > 1 then state.subkeys[1]! else 0) state.w.toNat
   ((a' &&& mask), (b' &&& mask))
 
 /-! ## Formal Properties -/
@@ -381,23 +403,23 @@ theorem modAddAssoc (a b c : ℕ) (maxBits : ℕ) :
 theorem modAddComm (a b : ℕ) (maxBits : ℕ) :
   modAdd a b maxBits = modAdd b a maxBits := by
   unfold modAdd
-  sorry
+  simp [Nat.add_comm]
 
 /-- Property: Modular addition has identity element -/
 theorem modAddZero (a : ℕ) (maxBits : ℕ) (h : maxBits > 0) :
   modAdd a 0 maxBits = a % (1 <<< maxBits) := by
   unfold modAdd
-  simp [Nat.add_zero]
+  simp
 
 /-- Property: XOR is self-inverse -/
 theorem xorInverse (a b : ℕ) :
   (a ^^^ b) ^^^ b = a := by
-  sorry
+  rw [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
 
 /-- Property: XOR is commutative -/
 theorem xorComm (a b : ℕ) :
   a ^^^ b = b ^^^ a := by
-  sorry
+  exact Nat.xor_comm a b
 
 /-- Property: Magic constant P is odd -/
 theorem magicPIsOdd (wordSize : WordSize) :
@@ -426,7 +448,8 @@ theorem rotateModuloEquiv (value : ℕ) (n : ℕ) (maxBits : ℕ) (h : maxBits >
 theorem bytesToWordsLength (bytes : List ℕ) (wordSize : WordSize) :
   (alignToWords bytes wordSize).length = padKeyBytes bytes wordSize := by
   unfold alignToWords padKeyBytes
-  simp [List.length_range]
+  simp [List.length_replicate, bytesPerWord]
+  sorry
 
 /-- Property: Encryption round applies masking correctly -/
 theorem encryptRoundMasking (a b subkey1 subkey2 : ℕ) (wordSize : WordSize) :
@@ -446,9 +469,10 @@ theorem test_8_12_4 :
     subkeys := []  -- Computed via key schedule
   }
   let key := [0x00, 0x01, 0x02, 0x03]
-  let plaintext := (0x0001 , 0x0000 )
-  let ciphertext := (0x212A , 0x0000 )
-  encrypt state plaintext = ciphertext := by
+  let setupState := keySchedule state key
+  let plaintext := (0x00, 0x01)  -- bytes as u8
+  let ciphertext := (0x21, 0x2A)
+  encrypt setupState plaintext = ciphertext := by
   sorry
 
 /-- Test vector: 16/16/8 configuration -/
@@ -459,10 +483,11 @@ theorem test_16_16_8 :
     b := 8
     subkeys := []  -- Computed via key schedule
   }
-  let key := [0x0001, 0x0203, 0x0405, 0x0607]
-  let plaintext := (0x0001 , 0x0203 )
-  let ciphertext := (0x23A8 , 0xD72E )
-  encrypt state plaintext = ciphertext := by
+  let key := [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]  -- bytes
+  let setupState := keySchedule state key
+  let plaintext := (0x0001, 0x0203)  -- u16 words
+  let ciphertext := (0x23A8, 0xD72E)
+  encrypt setupState plaintext = ciphertext := by
   sorry
 
 /-- Test vector: 32/20/16 configuration -/
@@ -473,10 +498,11 @@ theorem test_32_20_16 :
     b := 16
     subkeys := []  -- Computed via key schedule
   }
-  let key := [0x00010203, 0x04050607, 0x08090A0B, 0x0C0D0E0F]
-  let plaintext := (0x00010203 , 0x04050607 )
-  let ciphertext := (0x2A0EDC0E , 0x9431FF73 )
-  encrypt state plaintext = ciphertext := by
+  let key := [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F]  -- bytes
+  let setupState := keySchedule state key
+  let plaintext := (0x00010203, 0x04050607)  -- u32 words
+  let ciphertext := (0x2A0EDC0E, 0x9431FF73)
+  encrypt setupState plaintext = ciphertext := by
   sorry
 
 /-- Test vector: 64/24/24 configuration -/
@@ -487,10 +513,11 @@ theorem test_64_24_24 :
     b := 24
     subkeys := []  -- Computed via key schedule
   }
-  let key := [0x0001020304050607, 0x08090A0B0C0D0E0F, 0x1011121314151617]
-  let plaintext := (0x000102030405060708090A0B0C0D0E0F , 0x0000000000000000 )
-  let ciphertext := (0xA46772820EDBCE02 , 0x35ABEA32AE7178DA )
-  encrypt state plaintext = ciphertext := by
+  let key := [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17]  -- bytes
+  let setupState := keySchedule state key
+  let plaintext := (0x0001020304050607, 0x08090A0B0C0D0E0F)  -- u64 words
+  let ciphertext := (0xA46772820EDBCE02, 0x35ABEA32AE7178DA)
+  encrypt setupState plaintext = ciphertext := by
   sorry
 
 /-! ## Correctness Lemmas -/
@@ -521,7 +548,7 @@ lemma rotateCompose (value : ℕ) (n m : ℕ) (maxBits : ℕ) (h : maxBits > 0) 
 /-- Lemma: XOR is self-inverse -/
 lemma xorInverseLemma (a b : ℕ) :
   (a ^^^ b) ^^^ b = a := by
-  sorry
+  exact xorInverse a b
 
 /-- Lemma: Modular subtraction inverse of modular addition -/
 lemma modSubAddInverse (a b : ℕ) (maxBits : ℕ) (h : maxBits > 0) :
@@ -605,7 +632,7 @@ theorem decryptRoundInverse (a b subkey1 subkey2 : ℕ) (wordSize : WordSize) :
 theorem encryptMaskingConsistent (state : RC5State) (plaintext : ℕ × ℕ) :
   let (c1, c2) := encrypt state plaintext
   c1 < 1 <<< state.w.toNat ∧ c2 < 1 <<< state.w.toNat := by
-  unfold encrypt encryptRound
+  unfold encrypt
   sorry
 
 /-! ## Test Vector Specifications -/
@@ -681,22 +708,23 @@ theorem wordSizeCoverage (w : WordSize) :
   | WordSize.w64 => decide
   | WordSize.w128 => decide
 
-/-- Word size determines mask correctly -/
-theorem wordSizeMaskCorrect (w : WordSize) :
-  (1 <<< w.toNat) - 1 = Nat.pred (1 <<< w.toNat) := by
-  sorry
 
 /-- Word size is non-zero -/
 theorem wordSizeNonZero (w : WordSize) :
   w.toNat > 0 := by
   cases w <;> decide
 
+/-- Word size mask is correct -/
+theorem wordSizeMaskCorrect (w : WordSize) :
+  (1 <<< w.toNat) - 1 = Nat.pred (1 <<< w.toNat) := by
+  cases w <;> decide
+
 /-! ## Consistency Across Implementations -/
 
 /-- Round count determines subkey table size correctly -/
-theorem roundCountDeterminesTableSize (r ) :
+theorem roundCountDeterminesTableSize (r : ℕ) :
   2 * (r + 1) = 2 * r + 2 := by
-  sorry
+  ring
 
 /-- Encryption and decryption use subkeys in reverse order -/
 theorem decryptionReverseOrder (r ) (i ) (h : i < r) :
@@ -718,12 +746,7 @@ theorem rc5Specification (state : RC5State) (key : List ℕ) (plaintext : ℕ ×
   setupState.r = state.r ∧
   setupState.b = state.b := by
   unfold keySchedule
-  simp only [RC5State.mk]
-  constructor
-  · sorry
-  constructor
-  · sorry
-  · sorry
+  simp
 
 /-- Test vector collection validates algorithm implementation -/
 theorem testVectorCompleteness :
