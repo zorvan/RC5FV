@@ -3,3 +3,4 @@
 import Tests.Basic
 import Tests.RustRC5
 import Tests.RustRC5Utils
+import Tests.RustRC5KeySchedule
